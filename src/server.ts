@@ -9,6 +9,7 @@ import Fastify, { LogController, type FastifyInstance, type FastifyReply } from 
 import websocket from '@fastify/websocket';
 import { eq, inArray, and, like, desc, asc, sql } from 'drizzle-orm';
 import { authGate } from './auth';
+import { wellFormed } from './hub';
 import { loginPageHTML } from './login';
 import {
   authMode, authIsOpen, verifyKey, storeKey, clearStored, isExposedBind, signSession, SESSION_COOKIE,
@@ -219,6 +220,8 @@ function ptyMax(): number | null {
   return cachedPtyMax;
 }
 
+const wfJson = (v: unknown): string => JSON.stringify(wellFormed(v));
+
 export async function buildServer(): Promise<FastifyInstance> {
   // 로거: 쿼리스트링의 캡처 키(?k=…)가 데몬 로그에 평문으로 남지 않게 가린다(issue #13).
   // (프록시/엣지 로그는 데몬이 못 막지만, 캡처 키는 저가치·회전가능이라 감수 가능.)
@@ -228,6 +231,8 @@ export async function buildServer(): Promise<FastifyInstance> {
       censor: (v: unknown) => (typeof v === 'string' ? v.replace(/([?&]k=)[^&]*/g, '$1REDACTED') : v),
     },
   } });
+  // REST 응답 객체도 같은 이유로 짝 잃은 서로게이트를 고친다(앱 reload · 목록이 이 길)
+  app.addHook('preSerialization', async (_req, _reply, payload) => wellFormed(payload));
   // 요청 로그는 느린 것(300ms 넘음)과 오류만: 요청마다 두 줄씩 하루 4.5MB 가 쌓였고 회전도 없었다
   app.addHook('onResponse', (req, reply, done) => {
     const ms = reply.elapsedTime;
@@ -2115,9 +2120,9 @@ export async function buildServer(): Promise<FastifyInstance> {
     const from = tailOk ? backToAnswer(d.turns, have) : 0;
     // 증분은 앱 사본이 이미 틀렸으면 못 고친다(빈 답이 그대로 남았다, 11/18) → 열 때는 늘 통째로. 증분은 끔
     void from;
-    if (false as boolean) socket.send(JSON.stringify({ t: 'hello', ...d, turns: d.turns.slice(from), from, total: d.turns.length }));
-    else socket.send(JSON.stringify({ t: 'hello', ...d }));
-    const off = subscribe(id, (e) => { try { socket.send(JSON.stringify(e)); } catch { /* 끊김 */ } });
+    if (false as boolean) socket.send(wfJson({ t: 'hello', ...d, turns: d.turns.slice(from), from, total: d.turns.length }));
+    else socket.send(wfJson({ t: 'hello', ...d }));
+    const off = subscribe(id, (e) => { try { socket.send(wfJson(e)); } catch { /* 끊김 */ } });
     const ping = setInterval(() => { try { socket.ping(); } catch { /* 끊김 */ } }, 25000);
     socket.on('close', () => { off(); clearInterval(ping); });
   });
