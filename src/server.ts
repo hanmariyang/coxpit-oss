@@ -2113,7 +2113,9 @@ export async function buildServer(): Promise<FastifyInstance> {
     const tailOk = have > 0 && have <= d.turns.length && q.tail && createHash('sha1').update(d.turns[have - 1]!.text).digest('hex').slice(0, 16) === q.tail;
     // 앱의 마지막 턴이 내 말이면 그 앞 답이 미완성으로 남아 있을 수 있다 → 마지막 답부터 다시
     const from = tailOk ? backToAnswer(d.turns, have) : 0;
-    if (tailOk) socket.send(JSON.stringify({ t: 'hello', ...d, turns: d.turns.slice(from), from, total: d.turns.length }));
+    // 증분은 앱 사본이 이미 틀렸으면 못 고친다(빈 답이 그대로 남았다, 11/18) → 열 때는 늘 통째로. 증분은 끔
+    void from;
+    if (false as boolean) socket.send(JSON.stringify({ t: 'hello', ...d, turns: d.turns.slice(from), from, total: d.turns.length }));
     else socket.send(JSON.stringify({ t: 'hello', ...d }));
     const off = subscribe(id, (e) => { try { socket.send(JSON.stringify(e)); } catch { /* 끊김 */ } });
     const ping = setInterval(() => { try { socket.ping(); } catch { /* 끊김 */ } }, 25000);
