@@ -29,7 +29,7 @@ import { versionInfo, selfUpdate } from './selfupdate';
 import { pushStatus, registerDevice, pushNotify, setPresence, activeDevice, pushSettings, savePushSettings, listDevices, setDevicePolicy, startPushTicker, pushLog, type Policy } from './push';
 import { chatFile, recentFiles, keepingItem, keepingItems, keepingSearch, keepingProjects } from './chatfiles';
 import type { ChoiceAnswer } from './askscreen';
-import { listChats, getChat, updateChat, chatDetail, closeChat, removeChat, restoreChat, pollStats, markSeenAll, subscribe, sendAny, answerAny, answerTmux, padKeys, interruptAny, adoptRun, openTmuxChat, startTmuxWatch, syncSessions } from './chat';
+import { listChats, getChat, updateChat, chatDetail, backToAnswer, closeChat, removeChat, restoreChat, pollStats, markSeenAll, subscribe, sendAny, answerAny, answerTmux, padKeys, interruptAny, adoptRun, openTmuxChat, startTmuxWatch, syncSessions } from './chat';
 import { launchRun, cleanupRun, stopRun, getRunDiff, loadRunDocs, mergeRun, getRunTermInfo, steerRun, exportRun, prRun, integrateRuns, planFanout, reviewTask, syncRun, openWorkbench, spawnSubtasks, listSubtasks, resolveAgentToken, taskCloseRisk, launchGroupTask, isRunLive, liveInPlaceRun, askGroupCoordinator, computeRunOutputs, normalizeOutputs, listReclaimableWorktrees, pruneWorktrees, worktreeDisk, listOrphanTmux, killTmuxSessions, noopSignal, groupOverlap, landTarget, mergePreview, startLandResolve, listDocuments, verifyRun, verifyBase, openSessionAt, deleteSession, getScrollback, sendRunInput, getRunPwd, getSessionChat, tmuxNewSession, claudeTagEnvForRun, INSTANCE_TAG, ensureRunTmux } from './orchestrator';
 import { tmuxInstanceEnv } from './core';
 import { openTerm } from './term';
@@ -2111,7 +2111,9 @@ export async function buildServer(): Promise<FastifyInstance> {
     const q = (req.query ?? {}) as { have?: string; tail?: string };
     const have = Math.max(0, Number(q.have) || 0);
     const tailOk = have > 0 && have <= d.turns.length && q.tail && createHash('sha1').update(d.turns[have - 1]!.text).digest('hex').slice(0, 16) === q.tail;
-    if (tailOk) socket.send(JSON.stringify({ t: 'hello', ...d, turns: d.turns.slice(have), from: have, total: d.turns.length }));
+    // 앱의 마지막 턴이 내 말이면 그 앞 답이 미완성으로 남아 있을 수 있다 → 마지막 답부터 다시
+    const from = tailOk ? backToAnswer(d.turns, have) : 0;
+    if (tailOk) socket.send(JSON.stringify({ t: 'hello', ...d, turns: d.turns.slice(from), from, total: d.turns.length }));
     else socket.send(JSON.stringify({ t: 'hello', ...d }));
     const off = subscribe(id, (e) => { try { socket.send(JSON.stringify(e)); } catch { /* 끊김 */ } });
     const ping = setInterval(() => { try { socket.ping(); } catch { /* 끊김 */ } }, 25000);

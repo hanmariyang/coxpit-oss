@@ -452,6 +452,14 @@ function findTranscriptSlow(sid: string): string | null {
   return null;
 }
 
+/** 바뀐 데부터 보낼 때 그 앞의 마지막 답부터 다시 보낸다.
+ *  폰이 잠든 사이 끝난 답을 못 받으면, 다음 말이 오갈 때 「그 뒤만」 받아 앞 답이 「도구 1번」으로 영영 남았다(11/18 오너). */
+export function backToAnswer(turns: Turn[], from: number): number {
+  let i = Math.min(from, turns.length);
+  while (i > 0 && turns[i - 1]!.role !== 'assistant') i--;
+  return i > 0 ? i - 1 : 0;
+}
+
 export function chatDetail(id: string) {
   const m = getChat(id); if (!m) return null;
   const tst = tmuxState.get(id);
@@ -997,6 +1005,7 @@ async function pollTmux(id: string): Promise<void> {
       && (prev[from]!.tools?.length ?? 0) === (turns[from]!.tools?.length ?? 0)) from++;
     if (from === prev.length && from === turns.length) { announce(id); return; }
     st.sent = turns;
+    from = backToAnswer(turns, from);
     emit(id, { t: 'patch', from, turns: turns.slice(from), total: turns.length });
     announce(id);
   }
