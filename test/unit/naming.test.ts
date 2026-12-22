@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 const { makeNaming } = await import('../../src/core/naming.ts');
 
 const names = makeNaming('coxpit');
-const REPO = '/Users/someone/code/eduops';
+const REPO = '/Users/someone/code/myapp';
 
 test('the product names are exactly what is already on disk', () => {
   assert.equal(names.worktreeParent(REPO), '/Users/someone/code/.coxpit-worktrees');
