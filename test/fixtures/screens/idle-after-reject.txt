@@ -1,0 +1,39 @@
+ ▐▛███▛█   Claude Code v2.1.355
+▝▜██████▀  Model · Plan
+ ▝▝   ▝▝   /tmp/probe
+
+  [✻] [✻] [✻] · Share Claude Code and earn $10 in usage credits · /passes
+
+❯ Run exactly this bash command and nothing else: touch probe.txt
+
+  Did not run 1 call
+  ⎿  $ touch probe.txt
+  ⎿  Interrupted · What should Claude do instead?
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts
