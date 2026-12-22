@@ -50,7 +50,13 @@ export interface ChatMeta {
 }
 export interface Turn { role: 'user' | 'assistant'; text: string; tools?: ToolUse[]; ts?: number; /** 마지막 도구 뒤에 쓴 글(= 끝 보고). 알림 · 목록 한 줄에 쓴다 */ final?: string }
 export interface ToolUse { name: string; summary: string }
-export interface SubAgent { id: string; desc: string; started: number; updated: number; current: string; running: boolean; shell?: boolean }
+export interface SubAgent {
+  id: string; desc: string; started: number; updated: number; current: string; running: boolean; shell?: boolean;
+  /** 끝남 표시 없이 30분 넘게 기록 없음(노란 카드) */ slow?: boolean;
+  type?: string; /** 이 에이전트를 띄운 에이전트 */ parent?: string; depth?: number;
+  /** 맡긴 일(앞 600자) · 최근 단계 3 · 중간에 남긴 말 · 끝 보고(앞 600자) */ prompt?: string; steps?: Array<{ ts: number; text: string }>; note?: string; result?: string;
+  /** 끝난 때 · 메인 대화에서 맡긴 때(대화에서 보기) */ ended?: number; turnTs?: number;
+}
 interface Ask {
   id: string; tool: string; input: unknown; summary: string; ts: number;
   /** approve(허락) · trust(폴더 믿기) · choice(객관식, questions) · menu(번호 메뉴, options) · keys(모르는 화면, screen). 없으면 approve */
@@ -74,6 +80,7 @@ interface Live {
   subs: Set<(e: unknown) => void>;
   reqSeq: number;
   agents?: SubAgent[];       // 이 대화의 claude 가 띄운 서브에이전트(돌고 있는 것 · 막 끝난 것)
+  agentsAt?: number;         // 마지막으로 agents 를 보낸 때(잦은 갱신 줄이기)
 }
 
 const IDLE_MS = 30 * 60 * 1000;
@@ -847,15 +854,13 @@ function logSkip(id: string, kind: string, why: string): void {
 // 끝남 = 메인 대본에 그 id 의 task-notification · task_status(끝) · (앞에서 돈 것은) tool_result 가 에이전트 마지막 기록 뒤에 있다.
 const AGENT_STALE_MS = 3 * 60 * 60 * 1000;   // 이보다 오래 조용하면 죽은 것으로 본다(claude 가 꺼진 채 남은 것)
 const AGENT_KEEP_MS = 15 * 60 * 1000;        // 끝난 것도 이만큼은 목록에 남긴다
-const AGENT_QUIET_MS = 10 * 60 * 1000;       // 도는 에이전트는 도구마다 대본을 쓴다. 10분 조용하면 멈춘 것(끊긴 · 꺼진 에이전트가 3시간 「작업 중」으로 남았다)
 // 뒤에서 돌린 셸(Bash run_in_background)도 같은 알림으로 끝난다 → 같이 센다
 interface BgShell { id: string; cmd: string; ts: number }
-const endIdx = new Map<string, { n: number; rows: unknown[]; ends: Map<string, number>; shells: Map<string, BgShell> }>();
-function agentEnds(f: string): Map<string, number> { return agentIndex(f).ends; }
+const endIdx = new Map<string, { n: number; rows: unknown[]; ends: Map<string, number>; shells: Map<string, BgShell>; calls: Map<string, number> }>();
 function agentIndex(f: string) {
   const rows = transcriptRows(f) as Array<Record<string, any>>;
   let c = endIdx.get(f);
-  if (!c || c.rows !== rows || c.n > rows.length) { c = { n: 0, rows, ends: new Map(), shells: new Map() }; endIdx.set(f, c); }
+  if (!c || c.rows !== rows || c.n > rows.length) { c = { n: 0, rows, ends: new Map(), shells: new Map(), calls: new Map() }; endIdx.set(f, c); }
   const put = (k: string, t: number) => { if (t > (c!.ends.get(k) ?? 0)) c!.ends.set(k, t); };
   for (; c.n < rows.length; c.n++) {
     const r = rows[c.n]!; const ts = Date.parse(r.timestamp ?? '') || 0;
@@ -865,6 +870,7 @@ function agentIndex(f: string) {
       for (const m of txt.matchAll(/<tool-use-id>([\w-]+)<\/tool-use-id>/g)) put('n:' + m[1]!, ts);
     }
     if (r.type === 'assistant' && Array.isArray(r.message?.content)) for (const b of r.message.content) {
+      if (b?.type === 'tool_use' && (b.name === 'Agent' || b.name === 'Task') && b.id) c.calls.set(b.id, ts);   // 맡긴 턴(대화에서 보기)
       if (b?.type === 'tool_use' && b.name === 'Bash' && b.input?.run_in_background === true) c.shells.set(b.id, { id: b.id, cmd: String(b.input.description || b.input.command || '').replace(/\s+/g, ' ').slice(0, 120), ts });
     }
     const a = r.attachment;
@@ -873,41 +879,74 @@ function agentIndex(f: string) {
   }
   return c;
 }
-const agentCur = new Map<string, { mt: number; current: string; started: number; finished: boolean }>();
-/** 에이전트 대본 꼬리: 지금 쓰는 도구 · 시작 때 · 끝냈는지(마지막 답이 글로 끝났거나 SubagentHandback) */
-function agentProgress(f: string, mt: number): { current: string; started: number; finished: boolean } {
+const AGENT_SLOW_MS = 30 * 60 * 1000;   // 끝남 표시 없이 이만큼 기록이 없으면 「오래 조용」(노란 카드). 여전히 작업 중으로 센다
+type AgentStep = { ts: number; text: string };
+// 단계 한 줄: 셸은 설명(description)이 있으면 그걸로(명령 앞 「cd <긴 경로> &&」 만 보이던 것), 없으면 앞의 cd 를 뗀다
+const toolLine = (tu: any): string => {
+  let s = tu.name === 'Bash' && tu.input?.description ? String(tu.input.description).replace(/\s+/g, ' ') : summarize(tu.name, tu.input);
+  if (tu.name === 'Bash') s = s.replace(/^cd\s+\S+\s*(&&|;)\s*/, '');
+  return (s === tu.name ? tu.name : `${tu.name} · ${s}`).slice(0, 200);
+};
+const textOf = (content: any[]): string => content.filter((x) => x?.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('\n').trim();
+/** 첫 줄(맡긴 일)을 읽는다. 첫 줄이 길 수 있어 256KB 까지 */
+function firstRow(fd: number, size: number): Record<string, any> | null {
+  const b = Buffer.alloc(Math.min(262144, size)); fs.readSync(fd, b, 0, b.length, 0);
+  const s = b.toString('utf8'); const nl = s.indexOf('\n');
+  try { return JSON.parse(nl < 0 ? s : s.slice(0, nl)); } catch { return null; }
+}
+const promptOf = (r: Record<string, any> | null): string => {
+  const c = r?.message?.content; return (typeof c === 'string' ? c : Array.isArray(c) ? textOf(c) : '').trim();
+};
+interface AgentTail { mt: number; current: string; started: number; finished: boolean; prompt: string; steps: AgentStep[]; note: string; result: string }
+const agentCur = new Map<string, AgentTail>();
+/** 에이전트 대본 꼬리: 지금 쓰는 도구 · 최근 단계 3 · 중간에 남긴 말 · 결과 · 끝냈는지(마지막 답이 글로 끝났거나 SubagentHandback) */
+function agentProgress(f: string, mt: number): AgentTail {
   const hit = agentCur.get(f); if (hit && hit.mt === mt) return hit;
-  let current = '', started = hit?.started ?? 0, finished = false;
+  let current = '', started = hit?.started ?? 0, finished = false, prompt = hit?.prompt ?? '', note = '', result = '';
+  const steps: AgentStep[] = [];
   try {
     const size = fs.statSync(f).size, fd = fs.openSync(f, 'r');
     try {
-      if (!started) { const b = Buffer.alloc(Math.min(4096, size)); fs.readSync(fd, b, 0, b.length, 0); started = Date.parse(JSON.parse(b.toString('utf8').split('\n')[0]!).timestamp) || 0; }
-      const n = Math.min(65536, size), b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, size - n);
+      if (!started) { const r = firstRow(fd, size); started = Date.parse(r?.timestamp ?? '') || 0; prompt = promptOf(r).slice(0, 600); }
+      const n = Math.min(131072, size), b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, size - n);
       const lines = b.toString('utf8').split('\n').reverse();
+      let first = true;
       for (const line of lines) {
         let j: Record<string, any>; try { j = JSON.parse(line); } catch { continue; }
         const content = j.type === 'assistant' && Array.isArray(j.message?.content) ? j.message.content : null;
         if (!content) continue;
-        const tu = content.slice().reverse().find((x: any) => x?.type === 'tool_use');
-        if (!tu) { if (j.message?.stop_reason === 'end_turn') { finished = true; break; } continue; }
-        if (tu.name === 'SubagentHandback') { finished = true; break; }
-        current = summarize(tu.name, tu.input); current = current === tu.name ? tu.name : `${tu.name} · ${current}`; break;
+        const ts = Date.parse(j.timestamp ?? '') || 0;
+        const tus = content.filter((x: any) => x?.type === 'tool_use');
+        const hb = tus.find((x: any) => x.name === 'SubagentHandback');
+        if (first) {
+          if (hb) { finished = true; result = String(hb.input?.message ?? ''); }
+          else if (!tus.length && j.message?.stop_reason === 'end_turn') { finished = true; result = textOf(content); }
+          else if (tus.length) current = toolLine(tus[tus.length - 1]);
+          first = false;
+        }
+        for (const tu of tus.slice().reverse()) if (tu.name !== 'SubagentHandback' && steps.length < 3) steps.push({ ts, text: toolLine(tu) });
+        if (!note && !finished) { const t = textOf(content); if (t) note = t; }
+        if (steps.length >= 3 && (note || finished)) break;
       }
     } finally { fs.closeSync(fd); }
   } catch { /* 읽다 실패 → 빈 줄 */ }
-  const v = { mt, current: current.slice(0, 160), started, finished }; agentCur.set(f, v); return v;
+  const v: AgentTail = { mt, current: current.slice(0, 160), started, finished, prompt, steps, note: note.slice(0, 300), result: result.slice(0, 600) };
+  agentCur.set(f, v); return v;
 }
-const metaCache = new Map<string, Record<string, any>>();   // meta.json 은 안 바뀐다 → 한 번만 읽는다(폴링마다 에이전트 42개를 다시 읽었다)
+// meta.json 은 끝날 때 finished:true 로 다시 쓰인다 → 파일 시각이 바뀔 때만 다시 읽는다(폴링마다 에이전트 42개를 다시 읽었다)
+const metaCache = new Map<string, { mt: number; meta: Record<string, any> }>();
 function agentMeta(p: string): Record<string, any> {
-  const c = metaCache.get(p); if (c) return c;
+  let mt = 0; try { mt = fs.statSync(p).mtimeMs; } catch { return {}; }
+  const c = metaCache.get(p); if (c && c.mt === mt) return c.meta;
   let meta: Record<string, any> = {}; try { meta = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return {}; }
   if (metaCache.size > 2000) metaCache.clear();
-  metaCache.set(p, meta); return meta;
+  metaCache.set(p, { mt, meta }); return meta;
 }
 function subAgents(transcript: string): SubAgent[] {
   const dir = path.join(transcript.replace(/\.jsonl$/, ''), 'subagents');
   let names: string[] = []; try { names = fs.readdirSync(dir).filter((x) => x.endsWith('.jsonl')); } catch { /* 에이전트 없음 · 셸만 볼 수 있다 */ }
-  const now = Date.now(); let ends: Map<string, number> | null = null;
+  const now = Date.now();
+  const ix = agentIndex(transcript);
   const out: SubAgent[] = [];
   for (const n of names) {
     const jf = path.join(dir, n);
@@ -915,26 +954,63 @@ function subAgents(transcript: string): SubAgent[] {
     if (now - mt > AGENT_STALE_MS) continue;
     const id = n.replace(/^agent-/, '').replace(/\.jsonl$/, '');
     const meta = agentMeta(path.join(dir, `agent-${id}.meta.json`));
-    ends ??= agentEnds(transcript);
-    // 뒤에서 도는 것은 띄우자마자 「launched」 tool_result 가 오므로 알림만 끝으로 친다
+    // 백그라운드는 띄우자마자 「launched」 tool_result 가 오므로 알림만 끝으로 친다
     const fg = meta.requestShape && meta.requestShape !== 'background';
-    const end = Math.max(ends.get(id) ?? 0, fg && meta.toolUseId ? (ends.get('tool:' + meta.toolUseId) ?? 0) : 0);
-    // 끝 알림이 대본 창(꼬리 4MB) 밖으로 밀려나도 에이전트 자기 대본으로 끝을 안다
+    const end = Math.max(ix.ends.get(id) ?? 0, fg && meta.toolUseId ? (ix.ends.get('tool:' + meta.toolUseId) ?? 0) : 0);
     const pr = agentProgress(jf, mt);
-    const running = end < mt - 1000 && !pr.finished && now - mt < AGENT_QUIET_MS;
-    if (!running && now - mt > AGENT_KEEP_MS) continue;
-    out.push({ id, desc: String(meta.description ?? meta.agentType ?? '에이전트').slice(0, 120), started: pr.started || mt, updated: mt, current: running ? pr.current : '', running });
+    // 끝 = Claude Code 의 끝남 표시(meta.finished) · 에이전트가 끝 보고를 씀 · 메인에 끝 알림. 조용한 시간으로 추측하지 않는다(긴 빌드가 「끝남」으로 보였다)
+    const running = meta.finished !== true && !pr.finished && end < mt - 1000;
+    if (!running && now - Math.max(mt, end) > AGENT_KEEP_MS) continue;
+    const tu = meta.toolUseId ? String(meta.toolUseId) : undefined;
+    out.push({
+      id, desc: String(meta.description ?? meta.agentType ?? '에이전트').slice(0, 120), started: pr.started || mt, updated: mt,
+      current: running ? pr.current : '', running,
+      slow: running && now - mt > AGENT_SLOW_MS ? true : undefined,
+      type: meta.agentType ? String(meta.agentType) : undefined,
+      parent: meta.parentAgentId ? String(meta.parentAgentId) : undefined,
+      depth: typeof meta.spawnDepth === 'number' ? meta.spawnDepth : undefined,
+      prompt: pr.prompt || undefined, steps: running && pr.steps.length ? pr.steps : undefined,
+      note: running && pr.note ? pr.note : undefined, result: !running && pr.result ? pr.result : undefined,
+      ended: running ? undefined : Math.max(end, meta.finished ? mt : 0) || mt,
+      turnTs: tu ? ix.calls.get(tu) : undefined,
+    });
   }
-  // 뒤에서 도는 셸: 끝 알림(같은 tool-use-id)이 아직 없으면 도는 중
-  const ix = agentIndex(transcript);
+  // 백그라운드 셸: 끝 알림(같은 tool-use-id)이 아직 없으면 도는 중
   for (const sh of ix.shells.values()) {
     if (now - sh.ts > AGENT_STALE_MS) continue;
     const end = ix.ends.get('n:' + sh.id) ?? 0;
     const running = end < sh.ts;
     if (!running && now - end > AGENT_KEEP_MS) continue;
-    out.push({ id: sh.id, desc: '셸 · ' + (sh.cmd || '명령'), started: sh.ts, updated: running ? sh.ts : end, current: '', running, shell: true });
+    out.push({ id: sh.id, desc: '셸 · ' + (sh.cmd || '명령'), started: sh.ts, updated: running ? sh.ts : end, current: '', running, shell: true, ended: running ? undefined : end, turnTs: sh.ts });
   }
-  return out.sort((a, b) => Number(b.running) - Number(a.running) || b.updated - a.updated).slice(0, 12);
+  // 도는 것은 전부, 끝난 것은 15분(위에서 거름). 위가 최근에 맡긴 것
+  return out.sort((a, b) => Number(b.running) - Number(a.running) || b.started - a.started).slice(0, 60);
+}
+/** 「단계 전체」: 에이전트 대본 전체에서 맡긴 일 전문 · 단계 전부(최근 순) · 중간에 남긴 말 · 결과 */
+export function agentDetail(chatId: string, agentId: string): Record<string, unknown> | null {
+  const m = getChat(chatId); if (!m) return null;
+  const sid = m.sid; if (!sid) return null;
+  const f = findTranscript(sid); if (!f) return null;
+  if (!/^[\w-]+$/.test(agentId)) return null;
+  const jf = path.join(f.replace(/\.jsonl$/, ''), 'subagents', `agent-${agentId}.jsonl`);
+  let raw = ''; try { raw = fs.readFileSync(jf, 'utf8'); } catch { return null; }
+  const meta = agentMeta(jf.replace(/\.jsonl$/, '.meta.json'));
+  const steps: AgentStep[] = [], notes: AgentStep[] = []; let prompt = '', result = '', started = 0, nTools = 0;
+  for (const line of raw.split('\n')) {
+    let j: Record<string, any>; try { j = JSON.parse(line); } catch { continue; }
+    const ts = Date.parse(j.timestamp ?? '') || 0;
+    if (!started && ts) started = ts;
+    if (!prompt && j.type === 'user') { prompt = promptOf(j); continue; }
+    if (j.type !== 'assistant' || !Array.isArray(j.message?.content)) continue;
+    const t = textOf(j.message.content); if (t) notes.push({ ts, text: t.slice(0, 2000) });
+    for (const tu of j.message.content) if (tu?.type === 'tool_use') {
+      if (tu.name === 'SubagentHandback') { result = String(tu.input?.message ?? ''); continue; }
+      nTools++; steps.push({ ts, text: toolLine(tu) });
+    }
+  }
+  if (!result && meta.finished && notes.length) result = notes.pop()!.text;
+  return { id: agentId, desc: String(meta.description ?? meta.agentType ?? '에이전트'), type: meta.agentType ?? null, started,
+    prompt: prompt.slice(0, 20000), tools: nTools, steps: steps.reverse().slice(0, 300), notes: notes.reverse().slice(0, 30), result: result.slice(0, 20000) };
 }
 
 /** 객관식 탭 줄에서 지금 질문 번호(색으로만 보여서 -e 로 한 번 더 읽는다) */
@@ -968,13 +1044,20 @@ async function pollTmux(id: string): Promise<void> {
   // 뒤에서 도는 셸은 세지 않는다: 개발 서버 · 감시처럼 안 끝나는 것, 끊겨 끝 알림이 안 온 것이 터미널은 쉬는데 몇 시간 「작업 중」으로 남겼다(11/01 오너).
   // 셸이 끝나면 claude 가 알림을 받아 다시 돌므로 그때 작업 중이 된다
   const nRun = agents.filter((a) => a.running && !a.shell).length;
-  if (c.state === 'idle' && nRun) { c.state = 'run'; c.current = `뒤에서 ${nRun}개 작업 중`; }
+  if (c.state === 'idle' && nRun) { c.state = 'run'; c.current = `백그라운드 ${nRun}개 실행 중`; }
   if (c.ask?.kind === 'choice' && (c.ask.tabs?.length ?? 0) > 1) c.ask.tab = await choiceTab(p.info);
   const hints = screenHints(p.screen); if (hints.length) tmuxHint.set(id, hints);
   const l = live(id);
   l.current = c.current;
   const agKey = JSON.stringify(agents);
-  if (agKey !== JSON.stringify(l.agents ?? [])) { l.agents = agents; emit(id, { t: 'agents', agents }); announce(id); }
+  // 단계 · 지금 하는 일만 바뀐 것은 3초에 한 번만 보낸다. 서브에이전트가 도구를 쓸 때마다 보내니 앱이 대화 화면을 쉬지 않고 다시 그렸다(12/10)
+  if (agKey !== JSON.stringify(l.agents ?? [])) {
+    const shape = (xs: SubAgent[]) => xs.map((a) => `${a.id}:${a.running ? 1 : 0}`).join(',');
+    const now = Date.now();
+    if (shape(agents) !== shape(l.agents ?? []) || now - (l.agentsAt ?? 0) >= 3000) {
+      l.agents = agents; l.agentsAt = now; emit(id, { t: 'agents', agents }); announce(id);
+    }
+  }
   const prevAsk = st.ask?.id;
   st.ask = c.ask;
   l.asks = new Map(c.ask ? [[c.ask.id, c.ask]] : []);

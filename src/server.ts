@@ -23,7 +23,7 @@ import { db } from './db';
 import { machines, repos, tasks, agentRuns, agentEvents, designCaptures, shareLinks, taskGroups, secrets } from './db/schema';
 import { BOOKMARKLET_JS } from './design';
 import { runShellOn, shq } from './exec';
-import { setTodo, searchChats, recentClaude, deleteChat, addSchedule, removeSchedule } from './chat';
+import { setTodo, searchChats, recentClaude, deleteChat, addSchedule, removeSchedule, agentDetail } from './chat';
 import { usage } from './usage';
 import { listAccounts, switchTo, setAlias, deleteAccount, loginStart, loginCode, loginCancel } from './accounts';
 import { versionInfo, selfUpdate } from './selfupdate';
@@ -1936,6 +1936,11 @@ export async function buildServer(): Promise<FastifyInstance> {
   app.get('/api/chats/:id', async (req, reply) => {
     const d = chatDetail((req.params as { id: string }).id);
     return d ?? reply.code(404).send({ error: 'not found' });
+  });
+  // 백그라운드 탭 「단계 전체」: 서브에이전트 하나의 맡긴 일 전문 · 단계 · 중간에 남긴 말 · 결과
+  app.get('/api/chats/:id/agents/:aid', async (req, reply) => {
+    const p = req.params as { id: string; aid: string };
+    return agentDetail(p.id, p.aid) ?? reply.code(404).send({ error: 'not found' });
   });
   app.patch('/api/chats/:id', async (req, reply) => {
     try { return { chat: updateChat((req.params as { id: string }).id, (req.body ?? {}) as Record<string, string>) }; }
