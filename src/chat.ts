@@ -22,7 +22,7 @@ import { eq } from 'drizzle-orm';
 import { runShellOn, shq } from './exec';
 import { cleanupRun, ensureRunTmux, getRunTermInfo, getSessionChat, openSessionAt } from './orchestrator';
 import { pushNotify, setOpenedLookup } from './push';
-import { screenAsk, choiceSteps, currentTab, PAD_KEYS, type QOption, type MenuOption, type ChoiceAnswer, type Step } from './askscreen';
+import { screenAsk, choiceSteps, currentTabOf, isReviewScreen, PAD_KEYS, type QOption, type MenuOption, type ChoiceAnswer, type Step } from './askscreen';
 import { blockingPrompt, classify, liveText, screenHints, tailOf } from './chatscreen';
 import { backToAnswer, doneLine, summarize, todoKey, turnsFromRows, type Row } from './chatturns';
 export { backToAnswer, todoKey };
@@ -873,8 +873,8 @@ export function agentDetail(chatId: string, agentId: string): Record<string, unk
 
 /** 객관식 탭 줄에서 지금 질문 번호(색으로만 보여서 -e 로 한 번 더 읽는다) */
 async function choiceTab(info: { machine: Parameters<typeof runShellOn>[0]; session: string }): Promise<number> {
-  const r = await runShellOn(info.machine, `tmux capture-pane -p -e -J -t ${shq(info.session)} 2>/dev/null | grep '←' | tail -1`, 6000);
-  return r.ok ? currentTab(r.stdout) : 0;
+  const r = await runShellOn(info.machine, `tmux capture-pane -p -e -J -t ${shq(info.session)} 2>/dev/null`, 6000);
+  return r.ok ? currentTabOf(r.stdout) : 0;
 }
 
 async function pollTmux(id: string): Promise<void> {
@@ -1200,7 +1200,7 @@ export async function answerTmux(id: string, askId: string, b: { pick?: number; 
     for (let i = 0; i < 10; i++) {
       await new Promise((r) => setTimeout(r, 300));
       const p = await paneInfo(m.runId); if (!p) break;
-      if (b.move !== 'prev' && b.move !== 'next' && /Ready to submit your answers/i.test(p.screen)) { await tmuxSteps(m, [{ key: '1' }]); done(); return { ok: true, via: 'keys' }; }
+      if (b.move !== 'prev' && b.move !== 'next' && isReviewScreen(p.screen)) { await tmuxSteps(m, [{ key: '1' }]); done(); return { ok: true, via: 'keys' }; }
       const c = classify(p.screen);
       if (c.ask?.id !== a.id) { done(); return { ok: true, via: 'keys' }; }
     }

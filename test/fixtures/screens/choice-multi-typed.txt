@@ -1,0 +1,27 @@
+❯ Call the AskUserQuestion tool now with two questions. Q1 header "Fruit", question "Which fruit?",
+  options Apple (desc: red) and Pear (desc: green), single select. Q2 header "Extras", question
+  "Which extras?", options Salt, Sugar, Lemon, multiSelect true. No other text.
+
+⏺ Declined to answer Claude's questions:
+  ⎿  · Which fruit? (Apple / Pear)
+     · Which extras? (Salt / Sugar / Lemon)
+
+
+❯ Call the AskUserQuestion tool now with two questions. Q1 header "Fruit", question "Which fruit?",
+  options Apple (desc: red) and Pear (desc: green), single select. Q2 header "Extras", question
+  "Which extras?", options Salt, Sugar, Lemon, multiSelect true. No other text.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Fruit ✔   Extras ✔   Submit
+
+  Which extras?
+    1. [ ] Salt
+           Salt
+    2. [✔] Sugar
+           Sugar
+    3. [ ] Lemon
+           Lemon
+  ❯ 4. [✔] Pepper
+       Next
+
+  ↑/↓ to navigate · enter to confirm · ctrl+g to edit in Vim · esc to cancel

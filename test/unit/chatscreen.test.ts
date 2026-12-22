@@ -198,25 +198,29 @@ test('real: back to the input box after rejecting — idle, sending allowed', ()
   assert.equal(blockingPrompt(s), null);
 });
 
-test('real: AskUserQuestion in 2.1.355 is read as a numbered menu (the choice parser expects the older layout)', () => {
-  // 지금 동작을 적어 둔다. 하나 고르기는 메뉴 카드의 번호로 답이 되지만(숫자 = 고르고 다음),
-  // 여럿 고르기는 번호가 체크만 바꾸고 「Next」 로 갈 길이 없어 앱에서 끝낼 수 없다 → 아래 todo.
-  const one = classify(real('choice-single'));
-  assert.equal(one.ask?.kind, 'menu');
-  assert.deepEqual(one.ask?.options, [{ n: 1, label: 'Apple' }, { n: 2, label: 'Pear' }, { n: 3, label: 'Type something else' }]);
-  const many = classify(real('choice-multi-checked'));
-  assert.equal(many.ask?.kind, 'menu');
-  assert.deepEqual(many.ask?.options?.map((o: { label: string }) => o.label), ['[ ] Salt', '[✔] Sugar', '[ ] Lemon', '[ ] Type something else']);
-  const review = classify(real('choice-review'));
-  assert.deepEqual(review.ask?.options, [{ n: 1, label: 'Submit answers' }, { n: 2, label: 'Cancel' }]);
+test('real: AskUserQuestion in 2.1.355 — single select with a second question waiting', () => {
+  const c = classify(real('choice-single'));
+  assert.equal(c.state, 'ask');
+  assert.equal(c.ask?.kind, 'choice');
+  assert.equal(c.ask?.question, 'Which fruit?');
+  assert.equal(c.ask?.multiSelect, false);
+  assert.deepEqual(c.ask?.choices, [{ label: 'Apple', description: 'red', checked: undefined }, { label: 'Pear', description: 'green', checked: undefined }]);
+  assert.deepEqual(c.ask?.tabs, [{ label: 'Fruit', done: false }, { label: 'Extras', done: false }]);
+  assert.equal(c.ask?.hasOther, true);
 });
 
-test('real: AskUserQuestion in 2.1.355 should be a choice card', { todo: 'askscreen.ts 가 새 화면 모양(탭 줄 「Ask  머리 ✔ … Submit」 · 「Type something else」 · 「Chat about this」 없음)을 읽게 한다' }, () => {
-  const one = classify(real('choice-single'));
-  assert.equal(one.ask?.kind, 'choice');
-  assert.equal(one.ask?.question, 'Which fruit?');
-  assert.deepEqual(one.ask?.choices?.map((o: { label: string }) => o.label), ['Apple', 'Pear']);
-  const many = classify(real('choice-multi-checked'));
-  assert.equal(many.ask?.multiSelect, true);
-  assert.deepEqual(many.ask?.choices?.map((o: { checked?: boolean }) => o.checked), [false, true, false]);
+test('real: AskUserQuestion in 2.1.355 — multi select keeps the check state, id stays the same while toggling', () => {
+  const a = classify(real('choice-multi')), b = classify(real('choice-multi-checked'));
+  assert.equal(a.ask?.multiSelect, true);
+  assert.deepEqual(b.ask?.choices?.map((o: { label: string; checked?: boolean }) => [o.label, o.checked]), [['Salt', false], ['Sugar', true], ['Lemon', false]]);
+  assert.deepEqual(a.ask?.tabs, [{ label: 'Fruit', done: true }, { label: 'Extras', done: false }]);
+  assert.deepEqual(b.ask?.tabs, [{ label: 'Fruit', done: true }, { label: 'Extras', done: true }]);   // 하나라도 체크하면 claude 가 그 탭에 ✔ 를 단다
+  assert.equal(a.ask?.id, b.ask?.id);                                             // 체크만 바뀐 것은 같은 질문이다(카드를 새로 만들지 않는다)
+});
+
+test('real: AskUserQuestion in 2.1.355 — the review page is a two-row menu', () => {
+  const c = classify(real('choice-review'));
+  assert.equal(c.ask?.kind, 'menu');
+  assert.deepEqual(c.ask?.options, [{ n: 1, label: 'Submit answers' }, { n: 2, label: 'Cancel' }]);
+  assert.doesNotMatch(c.ask?.title ?? '', /Ask\s+Fruit/);                         // 탭 줄은 제목에 섞이지 않는다
 });
