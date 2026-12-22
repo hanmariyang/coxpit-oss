@@ -9,7 +9,7 @@
 //   시작 control_request{subtype:'initialize'} · 권한 control_request{subtype:'can_use_tool'} → control_response
 //   중단 control_request{subtype:'interrupt'} · 권한 모드 control_request{subtype:'set_permission_mode'}
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,6 +23,9 @@ import { runShellOn, shq } from './exec';
 import { cleanupRun, ensureRunTmux, getRunTermInfo, getSessionChat, openSessionAt } from './orchestrator';
 import { pushNotify, setOpenedLookup } from './push';
 import { screenAsk, choiceSteps, currentTab, PAD_KEYS, type QOption, type MenuOption, type ChoiceAnswer, type Step } from './askscreen';
+import { blockingPrompt, classify, liveText, screenHints, tailOf } from './chatscreen';
+import { backToAnswer, doneLine, summarize, todoKey, turnsFromRows, type Row } from './chatturns';
+export { backToAnswer, todoKey };
 
 export type ChatState = 'idle' | 'run' | 'ask' | 'error' | 'gone';
 export type PermMode = 'default' | 'acceptEdits' | 'auto' | 'plan';
@@ -57,7 +60,7 @@ export interface SubAgent {
   /** 맡긴 일(앞 600자) · 최근 단계 3 · 중간에 남긴 말 · 끝 보고(앞 600자) */ prompt?: string; steps?: Array<{ ts: number; text: string }>; note?: string; result?: string;
   /** 끝난 때 · 메인 대화에서 맡긴 때(대화에서 보기) */ ended?: number; turnTs?: number;
 }
-interface Ask {
+export interface Ask {
   id: string; tool: string; input: unknown; summary: string; ts: number;
   /** approve(허락) · trust(폴더 믿기) · choice(객관식, questions) · menu(번호 메뉴, options) · keys(모르는 화면, screen). 없으면 approve */
   kind?: 'approve' | 'trust' | 'choice' | 'menu' | 'keys';
@@ -121,13 +124,6 @@ function live(id: string): Live {
   let l = lives.get(id);
   if (!l) { l = { proc: null, state: 'idle', partial: '', tools: [], current: '', asks: new Map(), started: 0, subs: new Set(), reqSeq: 0 }; lives.set(id, l); }
   return l;
-}
-
-/** 도구 입력을 한 줄로(앱의 「명령 n개 실행 · 펼치기」와 권한 카드). 비밀이 섞일 수 있는 긴 값은 자른다. */
-function summarize(name: string, input: unknown): string {
-  const i = (input ?? {}) as Record<string, unknown>;
-  const s = i.command ?? i.file_path ?? i.path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? '';
-  return String(s).replace(/\s+/g, ' ').slice(0, 300) || name;
 }
 
 export function summary(m: ChatMeta) {
@@ -219,7 +215,6 @@ export function updateChat(id: string, patch: { title?: string; mode?: string; m
 }
 
 /** 할 일 체크 하나. 글이 같으면 같은 할 일로 본다(답이 다시 그려져도 체크가 남게) */
-export function todoKey(text: string): string { return text.replace(/\s+/g, ' ').trim().slice(0, 200); }
 export function setTodo(id: string, text: string, done: boolean): ChatMeta {
   const m = getChat(id); if (!m) throw new Error('not found');
   const k = todoKey(text); if (!k) throw new Error('text required');
@@ -232,8 +227,6 @@ export function setTodo(id: string, text: string, done: boolean): ChatMeta {
 }
 
 /** 대화 기록 — claude 의 jsonl 이 정본. 세션이 아직 없으면 빈 목록. */
-type Row = { type?: string; uuid?: string; parentUuid?: string | null; logicalParentUuid?: string | null; timestamp?: string; isMeta?: boolean; isCompactSummary?: boolean; isSidechain?: boolean; message?: { content?: unknown } };
-
 /**
  * 대본 줄을 가볍게: 대화 · 상태에 쓰는 칸만 남긴다. 도구 결과 본문 · 그림 · 긴 입력은 버린다.
  * 대본은 그림 · 도구 결과로 세션마다 7~20MB 가 된다. 예전엔 꼬리 4MB 만 읽어서 세션을 열면 최근 몇 턴만 보였다(10/30 오너).
@@ -295,72 +288,9 @@ export function readTurns(m: ChatMeta, max = 300, hint?: string[]): Turn[] {
   if (!m.sid) return [];
   const f = findTranscript(m.sid); if (!f) return [];
   const rows = transcriptRows(f) as Row[];
-  // 대본은 가지를 칠 수 있다(같은 대화를 두 곳에서 이어 쓰면). 마지막 줄에서 parentUuid 를 거슬러
-  // 지금 이어지는 갈래만 남긴다 — 맥 화면의 claude 가 보는 것과 같게.
-  const byId = new Map(rows.filter((r) => r.uuid).map((r) => [r.uuid!, r]));
-  const flat = (r: Row): string => { const c = r.message?.content; return (typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (b as { text?: string })?.text ?? '').join(' ') : '').replace(/\s+/g, ' '); };
-  // 맥 화면에 떠 있는 답 글귀가 있으면 그 줄이 지금 갈래의 끝이다(같은 파일에 다른 갈래가 더 나중에 쓰였어도)
-  // 화면은 마크다운을 그려서 보인다(**굵게** · `코드` · # 머리). 글귀를 맞출 때는 양쪽 다 그 표시를 뺀다
-  const plain = (x: string) => x.replace(/[*`#_>|~\[\]]/g, '').replace(/\s+/g, ' ').trim();
-  const newest = [...rows].reverse().find((r) => (r.type === 'user' || r.type === 'assistant') && r.uuid && !r.isSidechain);
-  let last: Row | undefined;
-  for (const h of hint ?? []) {
-    const ph = plain(h); if (ph.length < 8) continue;
-    last = [...rows].reverse().find((r) => r.type === 'assistant' && r.uuid && plain(flat(r)).includes(ph));
-    if (last) break;   // 화면의 마지막 답이 끝. 그 뒤에 남이 덧붙인 줄은 이 claude 가 모른다
-  }
-  // 화면 글귀로 찾은 줄이 가장 새 줄의 조상이면 같은 갈래다 → 가장 새 줄까지 보인다.
-  // (끝 보고 첫 줄이 화면과 안 맞으면 중간 안내에서 끊겨 마지막 답이 안 왔다. 다시 보내야 왔다 11/01 오너)
-  if (last && newest && last !== newest) {
-    let cur: Row | undefined = newest; const seen = new Set<string>();
-    while (cur && cur.uuid && !seen.has(cur.uuid)) {
-      if (cur.uuid === last.uuid) { last = newest; break; }
-      seen.add(cur.uuid);
-      const up: string | null | undefined = cur.parentUuid ?? cur.logicalParentUuid;
-      cur = up ? byId.get(up) : undefined;
-    }
-  }
-  last ??= newest;
-  let chain: Row[] = rows;
-  if (last) {
-    const keep: Row[] = []; let cur: Row | undefined = last; const seen = new Set<string>();
-    // 맥락 압축 경계는 parentUuid 가 비고 logicalParentUuid 로 앞 대화를 가리킨다 → 그걸 따라 앞 대화까지 잇는다
-    while (cur && cur.uuid && !seen.has(cur.uuid)) {
-      seen.add(cur.uuid); keep.push(cur);
-      const up: string | null | undefined = cur.parentUuid ?? cur.logicalParentUuid;
-      cur = up ? byId.get(up) : undefined;
-    }
-    if (keep.length > 1) chain = keep.reverse();
-  }
-  const turns: Turn[] = [];
-  for (const j of chain) {
-    const ts = j.timestamp ? Date.parse(j.timestamp) : undefined;
-    const c = j.message?.content;
-    // 맥락이 차서 claude 가 스스로 쓴 요약은 사람의 말이 아니다 — 보이지 않는다
-    if (j.type === 'user' && !j.isMeta && !j.isCompactSummary) {
-      const raw = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => b?.type === 'text').map((b) => b.text ?? '').join('\n') : '';
-      // 여러 줄 붙여넣기는 claude 가 <pasted_content id="…"> 로 감싸 적는다 — 껍데기를 벗겨 보낸 말 그대로
-      const text = raw.replace(/<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">/g, '$1').trim();
-      if (text && !text.startsWith('<')) turns.push({ role: 'user', text, ts });
-    } else if (j.type === 'assistant' && Array.isArray(c)) {
-      const text = c.filter((b) => b?.type === 'text').map((b) => b.text ?? '').join('\n');
-      const tools = c.filter((b) => b?.type === 'tool_use').map((b) => ({ name: b.name, summary: summarize(b.name, b.input) }));
-      const prev = turns[turns.length - 1];
-      // 한 답이 여러 줄(도구 → 글 → 도구)로 나뉘어 적히므로, 사람이 말하기 전까지는 하나로 묶는다
-      if (prev && prev.role === 'assistant') {
-        if (text.trim()) {
-          prev.text = prev.text ? prev.text + '\n\n' + text : text;
-          prev.final = prev.final ? prev.final + '\n\n' + text : text;
-        }
-        if (tools.length) { prev.tools = [...(prev.tools ?? []), ...tools]; prev.final = ''; }   // 도구를 또 쓰면 앞 글은 중간 안내였다
-        if (ts) prev.ts = ts;
-      } else if (text.trim() || tools.length) turns.push({ role: 'assistant', text, tools, ts, final: tools.length ? '' : text });
-    }
-  }
-  return turns.slice(-max);
+  return turnsFromRows(rows, max, hint);
 }
 
-/** 대화 속 찾기: 대화마다 최근 300턴(대본 꼬리)에서 글귀를 찾는다. 대화당 앞 3개, 전체 60개까지 */
 export function searchChats(q: string): Array<{ id: string; title: string; hits: Array<{ ts?: number; role: string; snippet: string }> }> {
   const needle = q.trim().toLowerCase(); if (needle.length < 2) return [];
   const out: Array<{ id: string; title: string; hits: Array<{ ts?: number; role: string; snippet: string }> }> = [];
@@ -457,14 +387,6 @@ function findTranscriptSlow(sid: string): string | null {
     }
   } catch { /* 없음 */ }
   return null;
-}
-
-/** 바뀐 데부터 보낼 때 그 앞의 마지막 답부터 다시 보낸다.
- *  폰이 잠든 사이 끝난 답을 못 받으면, 다음 말이 오갈 때 「그 뒤만」 받아 앞 답이 「도구 1번」으로 영영 남았다(11/18 오너). */
-export function backToAnswer(turns: Turn[], from: number): number {
-  let i = Math.min(from, turns.length);
-  while (i > 0 && turns[i - 1]!.role !== 'assistant') i--;
-  return i > 0 ? i - 1 : 0;
 }
 
 export function chatDetail(id: string) {
@@ -652,11 +574,6 @@ export function shutdownChats(): void { for (const id of lives.keys()) closeChat
 // 폰에서 보낸 말을 coxpit 세션(tmux) 안의 claude 에 그대로 쳐 넣고, 그 claude 가 쓰는 대본을 읽어 앱에 보낸다.
 // claude 는 하나뿐이라 맥 화면과 폰이 같은 대화를 실시간으로 본다. 상태(작업 중 · 물어봄)는 화면을 읽어 판단한다.
 
-/** 화면에 보이는 claude 답 줄(⏺ …) 몇 개 — 대본에서 지금 갈래를 고르는 손잡이 */
-function screenHints(screen: string): string[] {
-  return screen.split('\n').filter((l) => /^\s*⏺\s+\S/.test(l)).map((l) => l.replace(/^\s*⏺\s+/, '').replace(/\s+/g, ' ').trim())
-    .filter((l) => l.length >= 12 && !/^(Bash|Read|Edit|Write|Update|Search|Grep|Glob)\(/.test(l)).slice(-3).reverse().map((l) => l.slice(0, 40));
-}
 const tmuxHint = new Map<string, string[]>();
 const tmuxState = new Map<string, { screen: string; mtime: number; ask?: Ask; polling?: boolean; fails?: number; cur?: string; live?: string; sent?: Turn[] }>();
 const recentCids = new Map<string, string[]>();   // 같은 말이 두 번 쳐지지 않게(앱이 다시 보낼 때)
@@ -680,51 +597,6 @@ async function paneInfo(runId: number) {
   if (!r.ok) return null;
   const [cmd, ...rest] = r.stdout.split('\n---\n');
   return { info, cmd: (cmd ?? '').trim(), screen: rest.join('\n---\n') };
-}
-
-function hashOf(s: string): string { return createHash('sha1').update(s).digest('hex').slice(0, 16); }
-function tailOf(screen: string, n = 20): string { return screen.split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim()).slice(-n).join('\n'); }
-
-/** 화면으로 상태를 본다: 승인 질문 → ask, 「esc to interrupt」 → run, 그 밖 → idle */
-function classify(screen: string): { state: ChatState; ask?: Ask; current: string } {
-  const lines = screen.split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim());
-  const tail = lines.slice(-25).join('\n');
-  // 처음 여는 폴더: 「이 폴더를 믿을까요?」
-  if (/trust this folder|Do you trust the files/i.test(tail) && /Enter to confirm/i.test(tail)) {
-    return { state: 'ask', ask: { id: 'tmux-trust', kind: 'trust', tool: 'Trust', input: null, summary: 'Open Claude Code in this folder? It will be able to read, edit and run files here.', ts: Date.now() }, current: 'trust this folder?' };
-  }
-  const q = /Do you want to [^\n?]{0,80}\?/i.exec(tail);
-  if (q && /(^|\n)[^\S\n]*[❯>]?[^\S\n]*1\.[^\S\n]+Yes\b/.test(tail)) {
-    // 질문 위의 명령 상자(테두리 안 글)를 요약으로
-    const before = tail.slice(0, q.index).split('\n').slice(-8)
-      .map((l) => l.replace(/^[\s│╭╰─╮╯]+|[\s│╭╰─╮╯]+$/g, '')).filter((l) => l && !/^─+$/.test(l));
-    const summary = (before.join('\n') + '\n' + q[0]).trim().slice(-600);
-    const id = 'tmux-' + Buffer.from(summary).toString('base64').slice(0, 24);
-    return { state: 'ask', ask: { id, kind: 'approve', tool: 'Terminal', input: null, summary, ts: Date.now() }, current: q[0] };
-  }
-  // 객관식 · 번호 메뉴(계획 승인 등) · 모르는 질문(비상구)
-  const sa = screenAsk(screen, !!blockingPrompt(screen));
-  if (sa?.kind === 'choice') {
-    const id = 'q-' + hashOf(sa.question + '|' + sa.options.map((o) => o.label).join('|'));
-    return { state: 'ask', ask: { id, kind: 'choice', tool: 'Question', input: null, summary: sa.question, ts: Date.now(),
-      question: sa.question, multiSelect: sa.multiSelect, choices: sa.options, typed: sa.typed, tabs: sa.tabs, tab: 0, cursor: sa.cursor, hasOther: sa.hasOther, preview: sa.preview }, current: sa.question };
-  }
-  if (sa?.kind === 'menu') {
-    const id = 'menu-' + hashOf(sa.title + '|' + sa.options.map((o) => o.label).join('|') + '|' + sa.body);
-    return { state: 'ask', ask: { id, kind: 'menu', tool: 'Menu', input: null, summary: sa.title || sa.options.map((o) => o.label).join(' · '), ts: Date.now(), title: sa.title, body: sa.body, options: sa.options, select: sa.select, cursor: sa.cursor }, current: sa.title };
-  }
-  if (sa?.kind === 'keys') {
-    return { state: 'ask', ask: { id: 'keys-' + hashOf(sa.screen), kind: 'keys', tool: 'Keys', input: null, summary: '터미널에서 입력을 기다려요', ts: Date.now(), screen: sa.screen }, current: 'waiting for input' };
-  }
-  if (/esc to interrupt/i.test(tail)) {
-    // 지금 실행 중인 도구(⏺ Bash(…)) 가 있으면 그것, 없으면 스피너 글귀(「Beaming…」)
-    const recent = lines.slice(-30);
-    const tool = [...recent].reverse().find((l) => /^\s*⏺\s+[A-Z][A-Za-z]+\(/.test(l));
-    const spin = [...recent].reverse().find((l) => /^\s*[✻✶✳✢·*]\s/.test(l) && /…/.test(l));
-    const cur = tool ? tool.replace(/^\s*⏺\s+/, '') : (spin ?? '').replace(/^\s*[✻✶✳✢·*]\s+/, '').replace(/\s*\(.*$/, '');
-    return { state: 'run', current: cur.slice(0, 160) };
-  }
-  return { state: 'idle', current: '' };
 }
 
 /** claude 가 프로세스마다 남기는 ~/.claude/sessions/<pid>.json — tmux 세션 이름과 지금 대화 번호 · 상태가 들어 있다 */
@@ -828,21 +700,7 @@ function onStateChange(id: string, prev: ChatState, s: ChatState): void {
   if (s === 'run') clearTimeout(finishTimers.get(id));
 }
 /** 끝남 알림 한 줄: 「할 일 n · 링크 m · 첫 문장」(상자 선 · 마크다운 뺌). 알림만 보고 열지 말지 정하게 */
-export function doneBody(m: ChatMeta): string {
-  const full = lastFinal.get(m.id) ?? m.last;
-  const clean = (s: string) => s.replace(/^[\s╌─━═│┃┌┐└┘├┤╭╮╰╯]+$/gm, '').replace(/\*\*|`|^#+\s*/gm, '').replace(/\n{2,}/g, '\n').trim();
-  const t = clean(full);
-  const todoAt = t.search(/^(오너 )?할 일\s*$/m); const linkAt = t.search(/^링크\s*$/m);
-  const head = t.slice(0, Math.min(...[todoAt, linkAt].filter((x) => x >= 0), t.length));
-  const todoPart = todoAt >= 0 ? t.slice(todoAt, linkAt > todoAt ? linkAt : undefined) : '';
-  const linkPart = linkAt >= 0 ? t.slice(linkAt) : '';
-  const nTodo = (todoPart.match(/^\s*\d+\.\s/gm) ?? []).length;
-  const nLink = (linkPart.match(/https?:\/\/|~\/|\/Users\//g) ?? []).length;
-  const first = head.replace(/\s+/g, ' ').trim();
-  const parts = [nTodo ? `할 일 ${nTodo}` : '', nLink ? `링크 ${nLink}` : ''].filter(Boolean);
-  const body = (parts.length ? parts.join(' · ') + ' · ' : '') + (first || '답이 왔어요');
-  return body.slice(0, 200);
-}
+export function doneBody(m: ChatMeta): string { return doneLine(lastFinal.get(m.id) ?? m.last); }
 const lastFinal = new Map<string, string>();   // 대화 → 마지막 답의 끝 보고 전체(알림 본문용. m.last 는 200자)
 function logSkip(id: string, kind: string, why: string): void {
   try { fs.appendFileSync(path.join(path.dirname(storePath()), 'push-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), chatId: id, kind, title: '', body: '', sent: [`건넘(${why}):0`] }) + '\n'); } catch { /* 기록은 덤 */ }
@@ -1094,34 +952,6 @@ async function pollTmux(id: string): Promise<void> {
   }
 }
 
-/** 화면에서 마지막 입력(❯ …) 아래, 아래쪽 상자 위의 글 — 작업 중에 차오르는 답 */
-function liveText(screen: string): string {
-  const lines = screen.split('\n');
-  let start = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (/^\s*❯\s+\S/.test(lines[i]!) ) { start = i + 1; break; }
-  if (start < 0) return '';
-  let end = lines.length;
-  for (let i = lines.length - 1; i >= start; i--) if (/^─{10,}/.test(lines[i]!.trim())) end = i;
-  // 화면은 ⏺ 로 시작하는 덩어리들이다. claude 가 쓴 글 덩어리만 남긴다 —
-  // 도구 덩어리(⏺ Bash(…) · 설명 줄 + ⎿ 출력), 상태 줄(✻ · ✔ Update installed · (ctrl+b …))은 대화 글이 아니다(오너 「맥 화면 정리」 10/30)
-  const blocks: string[][] = [];
-  let cur: string[] | null = null;
-  for (const raw of lines.slice(start, end)) {
-    const x = raw.replace(/\s+$/, '');
-    if (/^(⏺|●)\s/.test(x)) { cur = [x.replace(/^(⏺|●)\s+/, '')]; blocks.push(cur); continue; }
-    if (cur && (x === '' || /^\s{2}/.test(x))) { cur.push(x.replace(/^\s{2}/, '')); continue; }
-    cur = null;   // 덩어리 밖(상태 줄 · 안내 줄)
-  }
-  const prose = blocks.filter((b) => {
-    const head = b[0] ?? '';
-    if (/^[A-Z][\w-]*\(/.test(head)) return false;                     // Bash( · Read( · Update( …
-    if (b.some((l) => /^\s*⎿/.test(l))) return false;                   // 도구 출력이 붙은 덩어리
-    if (/·\s*\d+(\.\d+)?[sm]\b|\(ctrl\+/.test(head)) return false;      // 도는 중인 도구 설명 줄
-    return true;
-  }).map((b) => b.join('\n').trim()).filter(Boolean);
-  return prose.join('\n\n').replace(/\n{3,}/g, '\n\n').trim().slice(-4000);
-}
-
 /** /api/health 용: 대화마다 폴링 횟수 · 평균 ms · 최대 · 마지막 때 */
 const pollStat = new Map<string, { n: number; ms: number; at: number; max: number }>();
 export function pollStats() {
@@ -1241,13 +1071,6 @@ export async function openTmuxChat(cwd: string, title?: string, create?: boolean
 /** claude 가 무언가를 묻고 기다리는 중(폴더 믿기 · 허락 · 고르기). 이때 글을 넣고 엔터를 치면 엉뚱한 답이 된다
  *  — 폴더 믿기는 기본 선택이 「No, exit」라 claude 가 꺼진다(10/30 예약 시험) */
 export class BlockedError extends Error {}
-function blockingPrompt(screen: string): string | null {
-  const tail = screen.split('\n').filter((x) => x.trim()).slice(-14).join('\n');
-  if (/trust this folder|Do you trust the files|one you trust/i.test(tail)) return '폴더 믿기';
-  if (/Do you want to (proceed|make this edit|create|run)|❯\s*1\.\s*Yes|Enter to confirm|Esc to cancel/i.test(tail)) return '확인';
-  return null;
-}
-
 async function tmuxSend(m: ChatMeta, text: string): Promise<void> {
   let p = await paneInfo(m.runId!);
   // 재부팅 등으로 tmux 창이 없어졌으면 그 자리에 새로 만든다 → 아래에서 셸로 보고 claude --resume 으로 잇는다

@@ -1,0 +1,37 @@
+ ▐▛███▛█   Claude Code v2.1.355
+▝▜██████▀  Model · Plan
+ ▝▝   ▝▝   /tmp/probe
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+
+❯ Run exactly this bash command and nothing else: touch probe.txt
+
+  Did not run 1 call
+  ⎿  $ touch probe.txt
+  ⎿  Interrupted · What should Claude do instead?
+
+
+❯ Call the AskUserQuestion tool now with two questions. Q1 header "Fruit", question "Which fruit?",
+  options Apple (desc: red) and Pear (desc: green), single select. Q2 header "Extras", question
+  "Which extras?", options Salt, Sugar, Lemon, multiSelect true. No other text.
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Fruit ✔   Extras   Submit
+
+  Which extras?
+  ❯ 1. [ ] Salt
+           Salt
+    2. [ ] Sugar
+           Sugar
+    3. [ ] Lemon
+           Lemon
+    4. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel
