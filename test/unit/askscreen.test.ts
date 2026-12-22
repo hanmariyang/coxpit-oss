@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { parseChoice, parseMenu, parseSelect, screenAsk, choiceSteps, choiceText, currentTab, isChoiceScreen, PAD_KEYS } =
+const { parseChoice, parseMenu, parseSelect, screenAsk, choiceSteps, choiceText, currentTab, currentTabOf, isReviewScreen, isChoiceScreen, PAD_KEYS } =
   await import('../../src/askscreen.ts');
 
 const RULE = '─'.repeat(60);
@@ -213,4 +213,74 @@ test('currentTab: the tab with a background colour is the current question', () 
 test('PAD_KEYS: only the keys the app keypad may send', () => {
   for (const k of ['Escape', 'Enter', 'Up', 'Down', '0', '9']) assert.equal(PAD_KEYS.has(k), true, k);
   for (const k of ['C-c', 'a', 'rm -rf', '10']) assert.equal(PAD_KEYS.has(k), false, k);
+});
+
+// ── 새 모양(claude 2.1.355, 실제 화면) ─────────────────────────
+// 여기 화면과 키 순서는 12/22 사설 tmux 에서 실제로 눌러 본 것이다: 하나 고르기 숫자 = 고르고 다음,
+// 직접 입력 = n+1 · 글 · 엔터, 여럿 고르기 숫자 = 체크, ↓ 로 Next 까지 가서 엔터, 답 확인 = 1.
+import fs from 'node:fs';
+const real = (name: string) => fs.readFileSync(new URL(`../fixtures/screens/${name}.txt`, import.meta.url), 'utf8');
+
+test('new layout: one question — "Ask · header", wrapped question, descriptions', () => {
+  const c = parseChoice(real('choice-one-question'))!;
+  assert.deepEqual(c.tabs, [{ label: 'Color', done: false }]);
+  assert.equal(c.question, 'Which color do you want for the very long title that wraps?');
+  assert.deepEqual(c.options.map((o) => [o.label, o.description]), [['Red', 'warm'], ['Blue', 'cool']]);
+  assert.equal(c.typed, undefined);
+  assert.equal(isChoiceScreen(real('choice-one-question')), true);
+});
+
+test('new layout: typed text in the free-text row, cursor on that row', () => {
+  const c = parseChoice(real('choice-multi-typed'))!;
+  assert.deepEqual(c.options.map((o) => o.label), ['Salt', 'Sugar', 'Lemon']);     // 직접 입력 줄은 선택지가 아니다
+  assert.equal(c.typed, 'Pepper');
+  assert.equal(c.cursor, 4);
+  assert.equal(c.options[0]!.description, undefined);                             // 설명이 없어 이름이 한 번 더 적힌 줄은 버린다
+});
+
+test('new layout: cursor on Next is n+2', () => {
+  const s = real('choice-multi-typed').replace('❯ 4. [✔] Pepper', '  4. [✔] Pepper').replace(/\n(\s*)Next/, '\n  ❯    Next');
+  assert.equal(parseChoice(s)!.cursor, 5);
+});
+
+test('new layout: parsed screen → the key sequences that were pressed for real', () => {
+  const one = parseChoice(real('choice-single'))!;
+  assert.deepEqual(choiceSteps(one, { picks: [0] }), [{ key: '1' }]);
+  assert.deepEqual(choiceSteps(one, { text: 'Mango' }), [{ key: '3' }, { lit: 'Mango' }, { key: 'Enter' }]);
+  const many = parseChoice(real('choice-multi'))!;                                // 아무것도 안 고른 화면, 커서 1
+  assert.deepEqual(choiceSteps(many, { picks: [1], text: 'Pepper' }),
+    [{ key: '2' }, { key: 'Down' }, { key: 'Down' }, { key: 'Down' }, { lit: 'Pepper' }, { key: 'Down' }, { key: 'Enter' }]);
+  const checked = parseChoice(real('choice-multi-checked'))!;                     // Sugar 가 이미 체크
+  assert.deepEqual(choiceSteps(checked, { picks: [1] }).filter((s: any) => /^\d$/.test(s.key ?? '')), []);
+});
+
+test('new layout: the review page is not a question; it is recognised for auto-submit', () => {
+  assert.equal(parseChoice(real('choice-review')), null);
+  assert.equal(isReviewScreen(real('choice-review')), true);
+  assert.equal(isReviewScreen(real('choice-multi')), false);
+  assert.equal(isReviewScreen(real('idle-after-reject')), false);
+  assert.equal(isReviewScreen('Review your answers\n Ready to submit your answers?\n ❯ 1. Submit'), true);   // 옛 모양
+});
+
+test('new layout: ordinary screens are not choice screens', () => {
+  for (const f of ['idle-after-reject', 'approve-bash', 'trust-folder']) {
+    assert.equal(isChoiceScreen(real(f)), false, f);
+    assert.equal(parseChoice(real(f)), null, f);
+  }
+  // 답 글에 탭 줄처럼 생긴 글이 있어도, 화면 끝이 질문 안내 줄이 아니면 아니다
+  assert.equal(isChoiceScreen(RULE + '\n  Ask  Fruit   Extras   Submit\n  1. Apple\n  2. Pear\n' + RULE + '\n❯ \n' + RULE), false);
+});
+
+test('new layout: current tab is the one in reverse video (raw lines captured with -e)', () => {
+  assert.equal(currentTab('  \x1b[1mAsk \x1b[7m Fruit \x1b[0m  Extras   Submit'), 0);
+  assert.equal(currentTab('  \x1b[1mAsk  \x1b[0mFruit ✔  \x1b[1;7m Extras \x1b[0m  Submit'), 1);
+  assert.equal(currentTab('  \x1b[1mAsk  \x1b[0mFruit ✔   Extras ✔  \x1b[1;7m Submit '), 2);
+});
+
+test('currentTabOf: finds the tab line in a whole coloured screen, either layout', () => {
+  const neu = ['\x1b[2m' + RULE + '\x1b[0m', '  \x1b[1mAsk  \x1b[0mFruit ✔  \x1b[1;7m Extras \x1b[0m  Submit', '  Which extras?', '  ❯ 1. [ ] Ask later', '  esc to cancel'].join('\n');
+  assert.equal(currentTabOf(neu), 1);                                             // 선택지에 「Ask」 가 있어도 탭 줄만 본다
+  const old = ['\x1b[0m←  ☒ 범위  \x1b[48;5;237m☐ 기능\x1b[0m  ☐ 순서  →', ' 질문', ' 1. 가'].join('\n');
+  assert.equal(currentTabOf(old), 1);
+  assert.equal(currentTabOf('그냥 화면\n❯ '), 0);
 });
