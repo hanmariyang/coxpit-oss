@@ -1,28 +1,38 @@
-import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { readFile, readdir, realpath, stat, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve as presolve, dirname as pdirname, join as pjoin, sep as psep } from 'node:path';
 import { createRequire } from 'node:module';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
+import Fastify, { LogController, type FastifyInstance, type FastifyReply } from 'fastify';
 import websocket from '@fastify/websocket';
 import { eq, inArray, and, like, desc, asc, sql } from 'drizzle-orm';
 import { authGate } from './auth';
+import { wellFormed } from './hub';
 import { loginPageHTML } from './login';
 import {
   authMode, authIsOpen, verifyKey, storeKey, clearStored, isExposedBind, signSession, SESSION_COOKIE,
   clientKey, rateCheck, rateFail, rateReset, setupAllowed,
   captureKey, captureKeyIsFixed, rotateCaptureKey, verifyCaptureKey,
 } from './authkey';
-import { config } from './config';
+import { config, runtime, tailscaleIp } from './config';
 import { readSettings, writeSettings } from './settings';
 import { readOpenTabs, writeOpenTabs, sanitizeOpenTabs } from './uistate';
 import { db } from './db';
 import { machines, repos, tasks, agentRuns, agentEvents, designCaptures, shareLinks, taskGroups, secrets } from './db/schema';
 import { BOOKMARKLET_JS } from './design';
 import { runShellOn, shq } from './exec';
-import { launchRun, cleanupRun, stopRun, getRunDiff, loadRunDocs, mergeRun, getRunTermInfo, steerRun, exportRun, prRun, integrateRuns, planFanout, reviewTask, syncRun, openWorkbench, spawnSubtasks, listSubtasks, resolveAgentToken, taskCloseRisk, launchGroupTask, isRunLive, liveInPlaceRun, askGroupCoordinator, computeRunOutputs, normalizeOutputs, listReclaimableWorktrees, pruneWorktrees, worktreeDisk, listOrphanTmux, killTmuxSessions, noopSignal, groupOverlap, landTarget, mergePreview, startLandResolve, listDocuments, verifyRun, verifyBase, openSessionAt, deleteSession, getScrollback, sendRunInput, getRunPwd, getSessionChat, tmuxNewSession, claudeTagEnvForRun } from './orchestrator';
+import { setTodo, searchChats, recentClaude, deleteChat, addSchedule, removeSchedule, agentDetail } from './chat';
+import { usage } from './usage';
+import { listAccounts, switchTo, setAlias, deleteAccount, loginStart, loginCode, loginCancel } from './accounts';
+import { versionInfo, selfUpdate } from './selfupdate';
+import { pushStatus, registerDevice, pushNotify, setPresence, activeDevice, pushSettings, savePushSettings, listDevices, setDevicePolicy, startPushTicker, pushLog, type Policy } from './push';
+import { chatFile, recentFiles, keepingItem, keepingItems, keepingSearch, keepingProjects } from './chatfiles';
+import type { ChoiceAnswer } from './askscreen';
+import { listChats, getChat, updateChat, chatDetail, backToAnswer, closeChat, removeChat, restoreChat, pollStats, markSeenAll, subscribe, sendAny, answerAny, answerTmux, padKeys, interruptAny, adoptRun, openTmuxChat, startTmuxWatch, syncSessions } from './chat';
+import { launchRun, cleanupRun, stopRun, getRunDiff, loadRunDocs, mergeRun, getRunTermInfo, steerRun, exportRun, prRun, integrateRuns, planFanout, reviewTask, syncRun, openWorkbench, spawnSubtasks, listSubtasks, resolveAgentToken, taskCloseRisk, launchGroupTask, isRunLive, liveInPlaceRun, askGroupCoordinator, computeRunOutputs, normalizeOutputs, listReclaimableWorktrees, pruneWorktrees, worktreeDisk, listOrphanTmux, killTmuxSessions, noopSignal, groupOverlap, landTarget, mergePreview, startLandResolve, listDocuments, verifyRun, verifyBase, openSessionAt, deleteSession, getScrollback, sendRunInput, getRunPwd, getSessionChat, tmuxNewSession, claudeTagEnvForRun, INSTANCE_TAG, ensureRunTmux } from './orchestrator';
+import { tmuxInstanceEnv } from './core';
 import { openTerm } from './term';
 import { attach as agentAttach, feed as agentFeed, input as agentInput, onExit as agentExit, detach as agentDetach, allAgentStates, spottedPorts } from './agentstate';
 import { scanListeners, scanPort, killPid, dropCache as dropListenerCache } from './procscan';
@@ -210,15 +220,25 @@ function ptyMax(): number | null {
   return cachedPtyMax;
 }
 
+const wfJson = (v: unknown): string => JSON.stringify(wellFormed(v));
+
 export async function buildServer(): Promise<FastifyInstance> {
   // 로거: 쿼리스트링의 캡처 키(?k=…)가 데몬 로그에 평문으로 남지 않게 가린다(issue #13).
   // (프록시/엣지 로그는 데몬이 못 막지만, 캡처 키는 저가치·회전가능이라 감수 가능.)
-  const app = Fastify({ logger: {
+  const app = Fastify({ logController: new LogController({ disableRequestLogging: true }), logger: {
     redact: {
       paths: ['req.url'],
       censor: (v: unknown) => (typeof v === 'string' ? v.replace(/([?&]k=)[^&]*/g, '$1REDACTED') : v),
     },
   } });
+  // REST 응답 객체도 같은 이유로 짝 잃은 서로게이트를 고친다(앱 reload · 목록이 이 길)
+  app.addHook('preSerialization', async (_req, _reply, payload) => wellFormed(payload));
+  // 요청 로그는 느린 것(300ms 넘음)과 오류만: 요청마다 두 줄씩 하루 4.5MB 가 쌓였고 회전도 없었다
+  app.addHook('onResponse', (req, reply, done) => {
+    const ms = reply.elapsedTime;
+    if (ms > 300 || reply.statusCode >= 500) req.log.info({ url: req.url, method: req.method, status: reply.statusCode, ms: Math.round(ms) }, ms > 300 ? 'slow' : 'error');
+    done();
+  });
   // 살아있는 웹 터미널 수 — pty 압력 조기경보(/api/health)용. openTerm 성공 시 +1, 소켓 close 시 -1.
   // 누수가 재발하면 이 값이 실제 열린 탭보다 커지지 않아도(닫을 때 감소), machine-wide ptmx 대비
   // 이 데몬의 부하를 노출한다. leak 재발 자체는 회귀 테스트(test/pty-fd.mjs)가 잡는다.
@@ -246,8 +266,11 @@ export async function buildServer(): Promise<FastifyInstance> {
     // v6.0 T6b — worktree 디스크 빚을 바깥(모니터링)에서도 볼 수 있게. 값은 캐시에서 나오고
     // du 는 배경에서 돈다(health 는 기다리지 않는다). 없거나 0 이면 아예 싣지 않는다.
     const wt = await worktreeDisk().catch(() => null);
+    const mem = process.memoryUsage();
     return {
       ok: true, name: 'coxpit', version: config.version, terminals: liveTerminals,
+      rssMb: Math.round(mem.rss / 1048576), heapMb: Math.round(mem.heapUsed / 1048576), uptimeS: Math.round(process.uptime()),
+      poll: pollStats(),
       ...(max ? { ptyMax: max } : {}),
       ...(wt && wt.count ? { worktrees: { count: wt.count, sizeKb: wt.sizeKb } } : {}),
     };
@@ -1867,7 +1890,246 @@ export async function buildServer(): Promise<FastifyInstance> {
   app.get('/ws', { websocket: true }, (socket) => {
     addSink(socket);
     socket.send(JSON.stringify({ type: 'hello', name: 'coxpit-fleet', version: config.version }));
-    socket.on('close', () => removeSink(socket));
+    socket.send(JSON.stringify({ type: 'presence', active: activeDevice() }));
+    socket.on('message', (raw: Buffer) => {
+      let m: { type?: string; active?: boolean; name?: string };
+      try { m = JSON.parse(String(raw)); } catch { return; }
+      if (m.type !== 'presence') return;
+      setPresence(socket, m);
+      broadcast({ type: 'presence', active: activeDevice() });
+    });
+    socket.on('close', () => { removeSink(socket); setPresence(socket, null); broadcast({ type: 'presence', active: activeDevice() }); });
+  });
+
+  // 대화 세션(하네스) — 폰 앱의 대화 화면. 터미널 없이 claude 를 stream-json 으로 몬다(src/chat.ts).
+  // direct: 이 맥의 테일스케일 주소(100.x). 폰이 ts.net 이름을 못 풀어 LA 경유(1초)로 다니던 것 → 앱이 이 주소를 기억해 두고 먼저 붙어 본다
+  const directUrl = (): string | null => {
+    const h = runtime.listenHost || config.host;
+    const ip = h === '0.0.0.0' ? tailscaleIp() : /^100\./.test(h) ? h : null;
+    return ip ? `http://${ip}:${config.port}` : null;
+  };
+  // update: 데몬 새 판이 있나(뒤처진 커밋 수, 1분 캐시). 앱이 맥 머리에 「● 새 판」을 보인다
+  let behindCache: { at: number; behind: number | null } = { at: 0, behind: null };
+  const behindNow = async (): Promise<number | null> => {
+    if (Date.now() - behindCache.at < 60000) return behindCache.behind;
+    behindCache = { at: Date.now(), behind: behindCache.behind };
+    try { const v = await versionInfo(false); behindCache.behind = v.updatable ? v.behind : null; } catch { /* 모름 */ }
+    return behindCache.behind;
+  };
+  app.get('/api/chats', async () => { void syncSessions(); return { chats: listChats(), direct: directUrl(), update: { behind: await behindNow() } }; });   // 맞추기는 뒤에서(목록은 바로)
+  app.post('/api/chats/seen-all', async (req) => ({ ok: true, n: markSeenAll(Array.isArray((req.body as { ids?: unknown })?.ids) ? ((req.body as { ids: unknown[] }).ids).map(String) : undefined) }));
+  app.post('/api/chats', async (req, reply) => {
+    const b = (req.body ?? {}) as { cwd?: string; title?: string; runId?: number; create?: boolean; resume?: string; quiet?: boolean };
+    try {
+      // 맥에서 쓰던 coxpit 세션에 붙기 · 아니면 그 폴더에 새 coxpit 세션을 열고 붙기(둘 다 tmux 안의 claude 하나)
+      if (b.runId != null) {
+        const rr = await db.select().from(agentRuns).where(eq(agentRuns.id, Number(b.runId))).limit(1);
+        const r = rr[0]; if (!r) return reply.code(404).send({ error: 'run not found' });
+        const tk = await db.select().from(tasks).where(eq(tasks.id, r.taskId)).limit(1);
+        return reply.code(201).send({ chat: await adoptRun(r.id, b.title || r.title || tk[0]?.title || undefined) });
+      }
+      if (!b.cwd) return reply.code(400).send({ error: 'cwd required' });
+      const c = await openTmuxChat(b.cwd, b.title, b.create === true, b.resume);
+      return reply.code(201).send({ chat: b.quiet === true ? updateChat(c.id, { quiet: true }) : c });
+    } catch (e) { return reply.code(400).send({ error: (e as Error).message }); }
+  });
+  app.get('/api/chats/:id', async (req, reply) => {
+    const d = chatDetail((req.params as { id: string }).id);
+    return d ?? reply.code(404).send({ error: 'not found' });
+  });
+  // 백그라운드 탭 「단계 전체」: 서브에이전트 하나의 맡긴 일 전문 · 단계 · 중간에 남긴 말 · 결과
+  app.get('/api/chats/:id/agents/:aid', async (req, reply) => {
+    const p = req.params as { id: string; aid: string };
+    return agentDetail(p.id, p.aid) ?? reply.code(404).send({ error: 'not found' });
+  });
+  app.patch('/api/chats/:id', async (req, reply) => {
+    try { return { chat: updateChat((req.params as { id: string }).id, (req.body ?? {}) as Record<string, string>) }; }
+    catch { return reply.code(404).send({ error: 'not found' }); }
+  });
+  app.post('/api/chats/:id/send', async (req, reply) => {
+    const id = (req.params as { id: string }).id; const bb = (req.body ?? {}) as { text?: string; cid?: string }; const text = String(bb.text ?? '');
+    if (!getChat(id)) return reply.code(404).send({ error: 'not found' });
+    try { await sendAny(id, text, bb.cid ? String(bb.cid).slice(0, 64) : undefined); return reply.code(202).send({ ok: true }); }
+    catch (e) { return reply.code(400).send({ error: (e as Error).message }); }
+  });
+  // 앱에서 보낸 파일: 데이터 폴더 uploads/<날짜>/ 에 두고 경로를 돌려준다(앱이 그 경로를 말에 붙여 보낸다).
+  // 저장소 폴더에 두지 않는다 — git 에 섞이지 않게.
+  app.post('/api/chats/:id/upload', { bodyLimit: 36 * 1024 * 1024 }, async (req, reply) => {
+    if (!getChat((req.params as { id: string }).id)) return reply.code(404).send({ error: 'not found' });
+    const b = (req.body ?? {}) as { name?: string; dataB64?: string };
+    if (!b.name || typeof b.dataB64 !== 'string') return reply.code(400).send({ error: 'name, dataB64 required' });
+    const d = new Date(); const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    const dir = pjoin(pdirname(presolve(process.env.COXPIT_DB || pjoin(homedir(), '.coxpit', 'coxpit.db'))), 'uploads', day);
+    try {
+      await mkdir(dir, { recursive: true });
+      return await fsUploadFile(dir, b.name, Buffer.from(b.dataB64, 'base64'));
+    } catch (e: any) { return reply.code(400).send({ error: String(e?.message || e) }); }
+  });
+  // 할 일 체크(폰 · 맥 앱이 같이 본다)
+  app.post('/api/chats/:id/todo', async (req, reply) => {
+    const b = (req.body ?? {}) as { text?: string; done?: boolean };
+    try { return { todos: setTodo((req.params as { id: string }).id, String(b.text ?? ''), b.done === true).todos ?? {} }; }
+    catch (e) { return reply.code(400).send({ error: (e as Error).message }); }
+  });
+  // 답에 나온 파일을 앱에서 연다(홈 안 · 숨김 폴더 밖만). 상대 경로는 그 대화 폴더 기준
+  app.get('/api/chats/:id/file', async (req, reply) => {
+    const m = getChat((req.params as { id: string }).id); if (!m) return reply.code(404).send({ error: 'not found' });
+    try {
+      const f = await chatFile(m.cwd, String((req.query as { path?: string }).path ?? ''));
+      return reply.type(f.mime).header('x-file-name', encodeURIComponent(f.name)).header('x-file-path', encodeURIComponent(f.path)).send(f.buf);
+    } catch (e) { return reply.code(404).send({ error: (e as Error).message }); }
+  });
+  // 그 대화 폴더에서 최근 바뀐 파일(세션 폴더 보기)
+  app.get('/api/chats/:id/recent', async (req, reply) => {
+    const m = getChat((req.params as { id: string }).id); if (!m) return reply.code(404).send({ error: 'not found' });
+    return { cwd: m.cwd, files: await recentFiles(m.cwd, 30) };
+  });
+  // keeping 기획 · 시안을 앱 안에서(토큰은 데몬만 든다).
+  // 설정이 없으면 503 + reason=unconfigured(앱은 「설정 없음」 안내), 항목이 없으면 404. 둘을 같은 404 로 주면 앱이 구별 못 한다(이슈 coxpit-app#1)
+  const keepingFail = (reply: { code: (n: number) => { send: (b: unknown) => unknown } }, e: unknown) => {
+    const message = (e as Error).message;
+    const off = message.includes('설정 없음') || message.includes('토큰 없음');
+    return reply.code(off ? 503 : 404).send(off ? { error: message, reason: 'unconfigured' } : { error: message });
+  };
+  app.get('/api/keeping/search', async (req, reply) => {
+    const q = (req.query ?? {}) as { project?: string; kind?: string; q?: string; limit?: string };
+    try { return { items: await keepingSearch({ project: q.project, kind: q.kind === 'plan' || q.kind === 'mockup' ? q.kind : undefined, query: q.q, limit: q.limit ? Number(q.limit) : undefined }) }; }
+    catch (e) { return keepingFail(reply, e); }
+  });
+  app.get('/api/keeping/projects', async (_req, reply) => {
+    try { return { projects: await keepingProjects() }; }
+    catch (e) { return keepingFail(reply, e); }
+  });
+  app.get('/api/keeping/items', async (req, reply) => {
+    const ids = String((req.query as { ids?: string } | undefined)?.ids ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    try { return { items: await keepingItems(ids) }; }
+    catch (e) { return keepingFail(reply, e); }
+  });
+  app.get('/api/keeping/:id', async (req, reply) => {
+    const v = Number((req.query as { version?: string } | undefined)?.version);
+    try { return await keepingItem((req.params as { id: string }).id, Number.isFinite(v) && v > 0 ? v : undefined); }
+    catch (e) { return keepingFail(reply, e); }
+  });
+  // 폰 푸시: 앱이 기기 토큰을 맡긴다 · 상태 · 시험 한 번
+  app.post('/api/push/register', async (req, reply) => {
+    try { registerDevice((req.body ?? {}) as Record<string, string>); return { ok: true, ...pushStatus() }; }
+    catch (e) { return reply.code(400).send({ error: (e as Error).message }); }
+  });
+  app.get('/api/push/status', async () => pushStatus());
+  app.get('/api/push/settings', async () => ({ ...pushSettings(), devices: listDevices() }));
+  app.patch('/api/push/settings', async (req) => ({ ...savePushSettings((req.body ?? {}) as Record<string, never>), devices: listDevices() }));
+  app.get('/api/push/devices', async () => ({ devices: listDevices() }));
+  app.patch('/api/push/devices/:device', async (req, reply) => {
+    const p = ((req.body ?? {}) as { policy?: string }).policy;
+    if (p !== 'all' && p !== 'ask' && p !== 'off') return reply.code(400).send({ error: 'policy: all | ask | off' });
+    return setDevicePolicy((req.params as { device: string }).device, p as Policy) ? { ok: true, devices: listDevices() } : reply.code(404).send({ error: 'no such device' });
+  });
+  app.get('/api/push/log', async (req) => ({ log: pushLog(Math.min(500, Number((req.query as { limit?: string }).limit) || 200)) }));
+  startPushTicker();
+  // 구독 한도 80 · 95%: 창마다 한 번 알린다(한도에 막혀 밤 작업이 서는 것)
+  const usageNotified = new Map<string, number>();
+  setInterval(() => {
+    const u = usage();
+    for (const [name, w] of [['5시간', u.fiveHour], ['주간', u.sevenDay]] as const) {
+      if (!w || !w.resetsAt) continue;
+      for (const th of [95, 80]) {
+        if (w.used < th) continue;
+        const key = `${name}|${th}`;
+        if (usageNotified.get(key) !== w.resetsAt) {
+          usageNotified.set(key, w.resetsAt);
+          const when = new Date(w.resetsAt); const hh = `${when.getHours()}:${String(when.getMinutes()).padStart(2, '0')}`;
+          void pushNotify({ chatId: 'usage', kind: 'usage', title: `${u.account ? u.account.split('@')[0] + ' · ' : ''}${name} 한도 ${w.used}%`, body: `${hh} 에 풀려요. 넘으면 밤 작업이 서요` });
+        }
+        break;
+      }
+    }
+  }, 5 * 60 * 1000);
+  app.get('/api/usage', async () => usage());
+  // ── 클로드 계정: 기기(맥) 단위(시안 v7) ──
+  app.get('/api/accounts', async () => listAccounts());
+  app.post('/api/accounts/switch', async (req, reply) => {
+    const r = switchTo(String((req.body as { email?: string })?.email ?? ''));
+    if (!r.ok) return reply.code(400).send({ error: r.error, current: r.current });
+    const liveChats = listChats().filter((c) => c.state && c.state !== 'gone').length;
+    return { ok: true, current: r.current, liveChats };
+  });
+  app.patch('/api/accounts/default', async (_req, reply) => reply.code(410).send({ error: '기본 계정은 없어요. 맥의 계정을 바꾸세요(/api/accounts/switch)' }));
+  app.patch('/api/accounts/:email', async (req, reply) => setAlias((req.params as { email: string }).email, String((req.body as { alias?: string })?.alias ?? '')) ? listAccounts() : reply.code(404).send({ error: '그런 계정이 없어요' }));
+  app.delete('/api/accounts/:email', async (req, reply) => { const r = deleteAccount((req.params as { email: string }).email); return r.ok ? listAccounts() : reply.code(400).send({ error: r.error }); });
+  app.post('/api/accounts/login', async (_req, reply) => { try { return await loginStart(); } catch (e) { return reply.code(500).send({ error: (e as Error).message }); } });
+  app.post('/api/accounts/login/code', async (req, reply) => { try { return await loginCode(String((req.body as { code?: string })?.code ?? '')); } catch (e) { return reply.code(400).send({ error: (e as Error).message }); } });
+  app.post('/api/accounts/login/cancel', async () => { loginCancel(); return { ok: true }; });
+  // 대화별 계정 바꾸기는 걷어 냈다(11/03, 계정은 기기 단위). 옛 앱(빌드 31)이 부르면 이유를 돌려준다
+  app.post('/api/chats/:id/account', async (_req, reply) => reply.code(410).send({ error: '계정은 대화별이 아니라 기기 단위로 바뀌어요(다음 앱 판)' }));
+  // 예약 보내기(데몬이 그 때 보낸다)
+  app.post('/api/chats/:id/schedule', async (req, reply) => {
+    const b = (req.body ?? {}) as { text?: string; at?: number };
+    try { return { chat: addSchedule((req.params as { id: string }).id, String(b.text ?? ''), Number(b.at)) }; }
+    catch (e) { return reply.code(400).send({ error: (e as Error).message }); }
+  });
+  app.delete('/api/chats/:id/schedule/:sid', async (req, reply) => {
+    const p = req.params as { id: string; sid: string };
+    try { return { chat: removeSchedule(p.id, p.sid) }; } catch (e) { return reply.code(404).send({ error: (e as Error).message }); }
+  });
+  // 앱에서 데몬 업데이트: 판 보기(?check=1 이면 원격도 지금 본다) · 당겨서 다시 켜기
+  app.get('/api/version', async (req) => versionInfo((req.query as { check?: string }).check === '1'));
+  app.post('/api/self-update', async () => selfUpdate());
+  app.get('/api/claude-recent', async () => ({ items: recentClaude() }));
+  app.get('/api/search', async (req) => ({ results: searchChats(String((req.query as { q?: string }).q ?? '').slice(0, 200)) }));
+  app.post('/api/push/test', async () => ({ sent: await pushNotify({ chatId: 'test', kind: 'test', title: 'Coxpit 알림 시험', body: '이 알림이 보이면 푸시가 붙었어요.' }) }));
+  app.post('/api/chats/:id/answer', async (req, reply) => {
+    const b = (req.body ?? {}) as { ask?: string; allow?: boolean; note?: string; pick?: number; text?: string; answers?: ChoiceAnswer[]; move?: 'next' | 'prev' | 'close' };
+    // 객관식 · 번호 메뉴: 고른 것으로 답한다
+    if (b.pick !== undefined || Array.isArray(b.answers) || b.move) {
+      const r = await answerTmux((req.params as { id: string }).id, String(b.ask ?? ''), b);
+      return r.ok ? r : reply.code(409).send({ error: r.error ?? 'failed' });
+    }
+    const ok = await answerAny((req.params as { id: string }).id, String(b.ask ?? ''), b.allow === true, b.note);
+    return ok ? { ok } : reply.code(409).send({ error: 'no such question' });
+  });
+  // 비상구: 화면이 모르는 질문일 때 앱 키패드가 키를 누른다
+  app.post('/api/chats/:id/keys', async (req, reply) => {
+    const b = (req.body ?? {}) as { keys?: unknown; text?: unknown };
+    const keys = Array.isArray(b.keys) ? b.keys.map(String).slice(0, 30) : [];
+    const text = typeof b.text === 'string' ? b.text.slice(0, 2000) : undefined;
+    if (!keys.length && !text) return reply.code(400).send({ error: 'no keys' });
+    return (await padKeys((req.params as { id: string }).id, keys, text)) ? { ok: true } : reply.code(400).send({ error: 'bad key or no terminal' });
+  });
+  app.post('/api/chats/:id/interrupt', async (req) => ({ ok: await interruptAny((req.params as { id: string }).id) }));
+  app.post('/api/chats/:id/close', async (req) => { closeChat((req.params as { id: string }).id); return { ok: true }; });
+  app.post('/api/chats/:id/restore', async (req, reply) => {
+    const m = restoreChat((req.params as { id: string }).id);
+    return m ? { ok: true, chat: m } : reply.code(410).send({ error: '되돌릴 수 있는 때(30초)가 지났어요' });
+  });
+  app.delete('/api/chats/:id', async (req, reply) =>
+    (await deleteChat((req.params as { id: string }).id)) ? { ok: true } : reply.code(404).send({ error: 'not found' }));
+  // 넘겨 받을 수 있는 coxpit 세션 — claude 세션 id 가 붙은 열린 run
+  app.get('/api/chats-candidates', async () => {
+    const rows = await db.select().from(agentRuns);
+    const ts = await db.select().from(tasks);
+    const taskTitle = new Map(ts.map((t) => [t.id, t.title]));
+    const adopted = new Set(listChats().map((c) => c.runId).filter((x) => x != null));
+    return { runs: rows.filter((r) => r.tmuxWindow && r.worktreePath && r.status !== 'closed' && !adopted.has(r.id))
+      .map((r) => ({ runId: r.id, title: r.title || taskTitle.get(r.taskId) || '', cwd: r.worktreePath, sid: r.claudeSessionId, live: !!r.tmuxWindow })) };
+  });
+  app.get('/ws/chat/:id', { websocket: true }, (socket, req) => {
+    startTmuxWatch();
+    const id = (req.params as { id: string }).id;
+    const d = chatDetail(id);
+    if (!d) { socket.send(JSON.stringify({ t: 'error', message: 'not found' })); socket.close(); return; }
+    // 증분 hello: 앱이 이미 가진 턴 수(have)와 그 마지막 턴 글의 지문(tail)이 맞으면 그 뒤만 보낸다(300턴 300KB → 몇 KB)
+    const q = (req.query ?? {}) as { have?: string; tail?: string };
+    const have = Math.max(0, Number(q.have) || 0);
+    const tailOk = have > 0 && have <= d.turns.length && q.tail && createHash('sha1').update(d.turns[have - 1]!.text).digest('hex').slice(0, 16) === q.tail;
+    // 앱의 마지막 턴이 내 말이면 그 앞 답이 미완성으로 남아 있을 수 있다 → 마지막 답부터 다시
+    const from = tailOk ? backToAnswer(d.turns, have) : 0;
+    // 증분은 앱 사본이 이미 틀렸으면 못 고친다(빈 답이 그대로 남았다, 11/18) → 열 때는 늘 통째로. 증분은 끔
+    void from;
+    if (false as boolean) socket.send(wfJson({ t: 'hello', ...d, turns: d.turns.slice(from), from, total: d.turns.length }));
+    else socket.send(wfJson({ t: 'hello', ...d }));
+    const off = subscribe(id, (e) => { try { socket.send(wfJson(e)); } catch { /* 끊김 */ } });
+    const ping = setInterval(() => { try { socket.ping(); } catch { /* 끊김 */ } }, 25000);
+    socket.on('close', () => { off(); clearInterval(ping); });
   });
 
   // xterm 배포본 서빙(브라우저 터미널용, CDN 없음)
@@ -1915,23 +2177,14 @@ export async function buildServer(): Promise<FastifyInstance> {
       socket.close();
       return;
     }
-    // 세션 자동 소생 — 셸 exit 등으로 죽었어도 worktree 가 살아있으면 그 자리에서 재생성
-    const has = await runShellOn(info.machine, `tmux has-session -t ${shq('=' + info.session)} 2>&1`, 8000);
-    if (!has.ok) {
-      const rr = await db.select().from(agentRuns).where(eq(agentRuns.id, id)).limit(1);
-      const wt = rr[0]?.worktreePath ?? '';
-      // 소생한 페인에서도 `claude` 가 이 세션의 대화로 묶이게 태깅 env 를 다시 얹는다(없으면 빈 문자열).
-      const tagEnv = claudeTagEnvForRun(info.machine, rr[0]?.claudeSessionId ?? '');
-      const revive = wt
-        ? await runShellOn(info.machine, `export LANG=${shq(config.lang)}; test -d ${shq(wt)} && ${tmuxNewSession(`-d${tagEnv} -s ${shq(info.session)} -c ${shq(wt)}`)}`, 10000)
-        : { ok: false } as { ok: boolean };
-      if (!revive.ok) {
-        socket.send(JSON.stringify({ t: 'err', d: `tmux session '${info.session}' gone and could not be revived (worktree missing?)` }));
-        socket.close();
-        return;
-      }
-      socket.send(JSON.stringify({ t: 'o', d: '\r\n\x1b[90m[coxpit] session revived in the worktree\x1b[0m\r\n' }));
+    // 세션 자동 소생 — 셸 exit · 재부팅으로 죽었어도 worktree 가 살아있으면 그 자리에서 재생성
+    const ens = await ensureRunTmux(id);
+    if (ens === 'failed') {
+      socket.send(JSON.stringify({ t: 'err', d: `tmux session '${info.session}' gone and could not be revived (worktree missing?)` }));
+      socket.close();
+      return;
     }
+    if (ens === 'revived') socket.send(JSON.stringify({ t: 'o', d: '\r\n\x1b[90m[coxpit] session revived in the worktree\x1b[0m\r\n' }));
     let term;
     try {
       term = openTerm(info.machine, info.session, cols, rows);
